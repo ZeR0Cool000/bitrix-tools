@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Restore a trusted BitrixVM filesystem backup on a fresh Rocky 9 BitrixVM."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path, PurePosixPath
+import pwd
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+SITE = Path("/home/bitrix/www")
+WEB = "home/bitrix/www"
+DATA = "var/lib/mysql"
+SOCKET = "/tmp/recovery.sock"
+IMAGE = "percona/percona-server:5.7.44-48"
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def output(args, **kwargs):
+    return run(args, stdout=subprocess.PIPE, **kwargs).stdout.decode().strip()
+
+
+def sql(query):
+    return output(["mysql", "--batch", "--skip-column-names"], input=query.encode())
+
+
+def select_member(member):
+    path = PurePosixPath(member.name)
+    require(not path.is_absolute() and ".." not in path.parts,
+            "Небезопасный путь в архиве: " + member.name)
+    for prefix, group in ((WEB, "www"), (DATA, "data")):
+        try:
+            rel = path.relative_to(prefix)
+        except ValueError:
+            continue
+        if not rel.parts:
+            return None
+        if group == "www" and (rel.parts[:2] == ("bitrix", "backup")
+                               or rel.parts == ("backup.tar",)):
+            return None
+        if group == "data" and rel.name in ("mysql.sock", "mysql.sock.lock"):
+            return None
+        return group, rel
+    return None
+
+
+def check_space(archive, base):
+    sizes = {"www": 0, "data": 0}
+    with tarfile.open(archive, "r:*") as tar:
+        for member in tar:
+            selected = select_member(member)
+            if selected and member.isfile():
+                sizes[selected[0]] += member.size
+    required = sizes["www"] + sizes["data"] * 3 + 1024**3
+    require(shutil.disk_usage(base).free >= required,
+            f"Для распаковки и импорта требуется ориентировочно {required / 1024**3:.1f} ГиБ")
+    require(all(sizes.values()), "В архиве нужны home/bitrix/www и var/lib/mysql")
+
+
+def unpack(archive, work):
+    roots = {name: work / name for name in ("www", "data")}
+    for root in roots.values():
+        root.mkdir()
+    # Defer all links until regular files are extracted. Never traverse archive links.
+    links = []
+    directories = {}
+    with tarfile.open(archive, "r:*") as tar:
+        for member in tar:
+            selected = select_member(member)
+            if not selected:
+                continue
+            group, rel = selected
+            root = roots[group]
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if member.isdir():
+                dest.mkdir(exist_ok=True)
+                directories[dest] = member.mode & 0o777
+            elif member.isfile():
+                with tar.extractfile(member) as src, dest.open("xb") as dst:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+                dest.chmod(0o600 | (member.mode & 0o155))
+                os.utime(dest, (member.mtime, member.mtime))
+            elif member.islnk() or member.issym():
+                links.append((member, root, dest, group))
+            else:
+                raise RuntimeError("Особый тип файла в архиве: " + member.name)
+    for member, root, dest, group in links:
+        prefix = WEB if group == "www" else DATA
+        target = member.linkname
+        if member.islnk() or target.startswith("/"):
+            rel = PurePosixPath(target.lstrip("/")).relative_to(prefix)
+            target = os.path.relpath(root / rel, dest.parent)
+        candidate = (dest.parent / target).resolve()
+        require(root in (candidate, *candidate.parents), "Внешняя ссылка: " + member.name)
+        if member.islnk():
+            require(candidate.is_file(), "Цель жёсткой ссылки отсутствует: " + member.name)
+            os.link(candidate, dest)
+        else:
+            dest.symlink_to(target)
+    for dest, mode in directories.items():
+        dest.chmod(0o700 | (mode & 0o055))
+    for path in ("index.php", "bitrix/.settings.php", "bitrix/modules/main/include.php"):
+        require((roots["www"] / path).is_file(), "В архиве отсутствует " + path)
+    # Create only the empty backup directory for future Bitrix jobs.
+    backup = roots["www"] / "bitrix/backup"
+    backup.mkdir(exist_ok=True)
+    require(not any(backup.iterdir()), "Каталог старых бэкапов должен быть пуст")
+    require((roots["data"] / "ibdata1").is_file(), "В архиве отсутствует ibdata1")
+
+
+def patch_legacy(site):
+    def edit(relative, change):
+        path = site / relative
+        if path.is_file():
+            before = path.read_bytes()
+            after = change(before)
+            if before != after:
+                path.write_bytes(after)
+                print("PHP 8: " + relative, flush=True)
+                run(["php", "-d", "short_open_tag=1", "-l", str(path)])
+
+    edit("bitrix/modules/main/tools.php", lambda s: re.sub(
+        rb"(?m)^(\s*)\$GLOBALS \+= \$arr;[ \t]*$",
+        rb"\1foreach ($arr as $key => $value) {\n\1    if (!array_key_exists($key, $GLOBALS)) $GLOBALS[$key] = $value;\n\1}", s))
+    edit("bitrix/modules/main/include/urlrewrite.php", lambda s: re.sub(
+        rb'(?m)^[ \t]*if \(ini_get_bool\("register_globals"\)\)\s*\$GLOBALS \+= \$vars;', b"", s))
+    edit("bitrix/modules/bitrix.sitecorporate/include.php", lambda s: re.sub(
+        rb"(?m)^([ \t]*)function ShowPanel\(\)", rb"\1public static function ShowPanel()", s)
+         if b"$this" not in s and re.search(rb"class\s+CSiteCorporate\b", s, re.I) else s)
+
+
+def site_php(site, code):
+    return output(["sudo", "-u", "bitrix", "--", "php", "-d", "short_open_tag=1",
+                   "-d", "display_errors=stderr", "-r", code, str(site)])
+
+
+def quote(value):
+    # Used only after setting NO_BACKSLASH_ESCAPES in the same MySQL session.
+    return "'" + value.replace("'", "''") + "'"
+
+
+def recover_database(data, db, work, name):
+    require((data / db / "b_module.frm").is_file() and (data / "ib_logfile0").is_file(),
+            "Нужен физический бэкап Percona 5.7 с b_module.frm и ib_logfile0")
+    with (data / "ib_logfile0").open("rb") as f:
+        header = f.read(512)
+    versions = re.findall(rb"(?:MySQL|Percona(?: Server)?)\s+(\d+\.\d+\.\d+)", header)
+    require(not versions or all(v == b"5.7.44" for v in versions),
+            "Версия redo-журнала отличается от проверенной 5.7.44")
+    if not shutil.which("podman"):
+        run(["dnf", "-y", "install", "podman"])
+    for registry in ("mirror.gcr.io", "docker.io"):
+        image = registry + "/" + IMAGE
+        if subprocess.run(["podman", "image", "exists", image]).returncode == 0:
+            break
+        if subprocess.run(["podman", "pull", image]).returncode == 0:
+            break
+    else:
+        raise RuntimeError("Не удалось получить образ Percona")
+    require("5.7.44-48" in output(["podman", "run", "--rm", "--network=none",
+                                     "--entrypoint=mysqld", image, "--version"]),
+            "Неожиданная версия образа")
+    args = ["podman", "exec", name]
+    client = ["--no-defaults", "--socket=" + SOCKET, "-uroot"]
+    run(["podman", "run", "-d", "--name", name, "--network=none", "--user=mysql",
+         "-v", str(data) + ":/var/lib/mysql:Z,U", "--entrypoint=mysqld", image,
+         "--no-defaults", "--datadir=/var/lib/mysql", "--socket=" + SOCKET,
+         "--pid-file=/tmp/recovery.pid", "--skip-networking", "--skip-grant-tables",
+         "--skip-slave-start", "--event-scheduler=OFF"])
+    try:
+        for _ in range(120):
+            if subprocess.run(args + ["mysqladmin", *client, "ping"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                break
+            if output(["podman", "inspect", "-f", "{{.State.Running}}", name]) != "true":
+                break
+            time.sleep(2)
+        else:
+            raise RuntimeError("Истекло время запуска Percona")
+        source = output(args + ["mysql", *client, "-NB", db, "-e", COUNTS])
+        dump = work / "database.sql"
+        with dump.open("xb") as f:
+            run(args + ["mysqldump", *client, "--single-transaction", "--quick", "--hex-blob",
+                        "--routines", "--events", "--triggers", "--no-tablespaces",
+                        "--set-gtid-purged=OFF", "--default-character-set=utf8mb4", db], stdout=f)
+        charset = output(args + ["mysql", *client, "-NB", db, "-e",
+                                 "SELECT @@character_set_database, @@collation_database"]).split()
+        require(len(charset) == 2 and all(re.fullmatch(r"[a-zA-Z0-9_]+", x) for x in charset),
+                "Неизвестная кодировка исходной базы")
+        return dump, source, charset
+    finally:
+        subprocess.run(["podman", "logs", "--tail", "30", name], stdout=sys.stderr)
+        run(["podman", "rm", "-f", name])
+
+
+COUNTS = ("SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()),"
+          "(SELECT COUNT(*) FROM b_module)")
+
+
+def ensure_empty(db):
+    n = sql(f"SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='{db}')"
+            f"+(SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema='{db}')"
+            f"+(SELECT COUNT(*) FROM information_schema.events WHERE event_schema='{db}');")
+    require(n == "0", "Целевая база уже содержит объекты: " + db)
+
+
+@contextlib.contextmanager
+def pause():
+    active = [s for s in ("crond", "httpd", "php-fpm", "nginx")
+              if subprocess.run(["systemctl", "is-active", "--quiet", s]).returncode == 0]
+    try:
+        for service in active:
+            run(["systemctl", "stop", service])
+        yield
+    finally:
+        failures = [s for s in reversed(active) if subprocess.run(["systemctl", "start", s]).returncode]
+        require(not failures, "Не запустились службы: " + ", ".join(failures))
+
+
+def restore():
+    require(os.geteuid() == 0, "Запустите от root")
+    archive = SITE / "backup.tar"
+    osinfo = Path("/etc/os-release").read_text()
+    require(re.search(r'^ID="?rocky"?$', osinfo, re.M) and re.search(r'^VERSION_ID="?9(?:[."]|$)', osinfo, re.M),
+            "Скрипт рассчитан на Rocky Linux 9 / BitrixVM 9")
+    require(not SITE.is_symlink() and archive.is_file() and not archive.is_symlink(),
+            "Ожидается /home/bitrix/www/backup.tar")
+    archive.chmod(0o600)
+    os.chown(archive, 0, 0)
+    require(sql("SELECT VERSION()").startswith("8.0."), "Целевой сервер должен быть MySQL/Percona 8.0")
+    for cmd in ("php", "sudo", "systemctl"):
+        require(shutil.which(cmd), "Не найдена команда " + cmd)
+    if (SITE / "bitrix/.settings.php").exists():
+        existing_db = site_php(SITE, """
+            $_SERVER['DOCUMENT_ROOT']=$argv[1]; chdir($argv[1]);
+            $c=(require 'bitrix/.settings.php')['connections']['value']['default'];
+            if (!in_array($c['host'], ['localhost','127.0.0.1'], true)) exit(1);
+            echo $c['database'];
+        """)
+        require(re.fullmatch(r"[a-zA-Z0-9_]{1,64}", existing_db), "Неизвестная конфигурация текущего сайта")
+        ensure_empty(existing_db)
+    user = pwd.getpwnam("bitrix")
+    check_space(archive, SITE)
+    # Same filesystem as the document root. Old site is accessible only to root.
+    work = Path(tempfile.mkdtemp(prefix="bitrix-restore-", dir=SITE.parent.parent))
+    require(work.stat().st_dev == SITE.stat().st_dev, "Для переключения нужен один раздел с www")
+    print("Каталог восстановления:", work, flush=True)
+    work.chmod(0o711)
+    private = work / "private"
+    private.mkdir(mode=0o700)
+    stage = work / "www"
+    print("Распаковываю сайт и физическую базу (bitrix/backup пропускается)...", flush=True)
+    unpack(archive, work)
+    (work / "data").rename(private / "data")
+    patch_legacy(stage)
+    run(["chown", "-hR", f"{user.pw_uid}:{user.pw_gid}", str(stage)])
+    # Preserve web-server access to static files on BitrixVM.
+    run(["chmod", "-R", "u+rwX,g+rX", str(stage)])
+    stage.chmod(stat.S_IMODE(SITE.stat().st_mode))
+    config = json.loads(site_php(stage, """
+        $_SERVER['DOCUMENT_ROOT']=$argv[1]; chdir($argv[1]);
+        $config=require 'bitrix/.settings.php';
+        $c=$config['connections']['value']['default'];
+        echo json_encode([$c['database'],$c['login'],$c['password'],$c['host']]);
+    """))
+    db, login, password, host = config
+    require(re.fullmatch(r"[a-zA-Z0-9_]{1,64}", db) and db.lower() not in
+            ("mysql","sys","performance_schema","information_schema","ndbinfo"),
+            "Недопустимое имя базы")
+    require(re.fullmatch(r"bitrix[0-9_]*", login) and host == "localhost" and password,
+            "Нужен локальный пользователь сайта bitrix/bitrixN и непустой пароль")
+    ensure_empty(db)
+    name = "bx-" + work.name
+    dump, counts, charset = recover_database(private / "data", db, private, name)
+    # The original physical archive and the verified logical dump remain available.
+    print("Дамп готов. Переключаю сайт и импортирую базу...", flush=True)
+    with pause():
+        ensure_empty(db)
+        sql(f"CREATE DATABASE IF NOT EXISTS `{db}` CHARACTER SET {charset[0]} COLLATE {charset[1]};"
+            f"ALTER DATABASE `{db}` CHARACTER SET {charset[0]} COLLATE {charset[1]};")
+        print("При ошибке импорта дамп и исходные файлы сохраняются в", private, flush=True)
+        with dump.open("rb") as f:
+            run(["mysql", "--binary-mode", "--local-infile=0", db], stdin=f)
+        require(output(["mysql", "-NB", db, "-e", COUNTS]) == counts,
+                "Количество объектов или модулей отличается")
+        acct = f"'{login}'@'localhost'"
+        exists = sql(f"SELECT COUNT(*) FROM mysql.user WHERE User='{login}' AND Host='localhost'")
+        # Keep the previous VM password if it was different. Do not echo passwords in errors.
+        auth = site_php(stage, """
+            mysqli_report(MYSQLI_REPORT_OFF); $p=$argv[1]; $_SERVER['DOCUMENT_ROOT']=$p;
+            chdir($p); $c=(require 'bitrix/.settings.php')['connections']['value']['default'];
+            echo @mysqli_connect('localhost',$c['login'],$c['password']) ? 'ok' : 'no';
+        """)
+        if auth != "ok":
+            if exists == "1":
+                plugin = sql(f"SELECT plugin FROM mysql.user WHERE User='{login}' AND Host='localhost'")
+                require(plugin in ("caching_sha2_password","mysql_native_password"), "Необычный плагин учётной записи")
+                stmt = f"ALTER USER {acct} IDENTIFIED WITH {plugin} BY {quote(password)} RETAIN CURRENT PASSWORD"
+            else:
+                stmt = f"CREATE USER {acct} IDENTIFIED BY {quote(password)}"
+            rc = subprocess.run(["mysql", "--batch", "--binary-mode"],
+                                input=("SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';\n"+stmt+";\n").encode(),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            require(rc == 0, "Не удалось настроить пароль сайта в MySQL")
+        grant_db = db if sql("SELECT @@partial_revokes") == "1" else db.replace("_", r"\_")
+        sql(f"GRANT ALL PRIVILEGES ON `{grant_db}`.* TO {acct}")
+        previous = private / "previous-www"
+        SITE.rename(previous)
+        try:
+            stage.rename(SITE)
+            result = site_php(SITE, """
+                $_SERVER['DOCUMENT_ROOT']=$argv[1]; chdir($argv[1]);
+                define('NO_KEEP_STATISTIC',true); define('NO_AGENT_CHECK',true);
+                require 'bitrix/modules/main/include/prolog_before.php';
+                $r=\\Bitrix\\Main\\Application::getConnection()->query('SELECT DATABASE() AS db')->fetch();
+                echo PHP_EOL.'BX_DB='.$r['db'];
+            """)
+            require(result.endswith("BX_DB=" + db), "Битрикс не загрузился: " + result[-1000:])
+        except BaseException:
+            if not stage.exists():
+                SITE.rename(stage)
+            previous.rename(SITE)
+            raise
+    shutil.rmtree(private / "data")
+    print(f"ГОТОВО. Сайт: {SITE}. База: {db}. Объектов и модулей: {counts}.")
+    print(f"Дамп: {dump}. Исходный backup.tar: {previous / 'backup.tar'}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args()
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        lock = open("/run/bitrix-beget-restore.lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.umask(0o077)
+        restore()
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, tarfile.TarError) as err:
+        sys.exit("Остановка: " + str(err))
