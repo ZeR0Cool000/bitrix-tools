@@ -21,7 +21,7 @@ SITE = Path("/home/bitrix/www")
 WEB = "home/bitrix/www"
 DATA = "var/lib/mysql"
 SOCKET = "/tmp/recovery.sock"
-IMAGE = "percona/percona-server:5.7.44-48"
+
 
 
 def require(ok, message):
@@ -61,13 +61,86 @@ def select_member(member):
     return None
 
 
-def check_space(archive, base):
+def inspect_archive(archive):
+    """Identify a source engine before selecting any executable or touching services."""
     sizes = {"www": 0, "data": 0}
+    builds, redo, layouts, maria = set(), set(), set(), set()
     with tarfile.open(archive, "r:*") as tar:
         for member in tar:
             selected = select_member(member)
-            if selected and member.isfile():
+            if not member.isfile():
+                continue
+            if selected:
                 sizes[selected[0]] += member.size
+            name = str(PurePosixPath(member.name))
+            if name in (DATA + "/aria_log_control", DATA + "/mariadb_upgrade_info"):
+                maria.add(name)
+            if name == DATA + "/mysql.ibd":
+                layouts.add("8.0")
+            if re.fullmatch(DATA + r"/[^/]+/b_module\.frm", name):
+                layouts.add("5.7")
+            is_redo = name == DATA + "/ib_logfile0" or re.fullmatch(
+                DATA + r"/#innodb_redo/#ib_redo\d+", name)
+            if is_redo:
+                creator = tar.extractfile(member).read(48)[16:48].split(b"\0")[0]
+                if b"MariaDB" in creator:
+                    maria.add("redo: " + creator.decode("ascii", "replace"))
+                match = re.search(rb"(?:MySQL|Percona(?: Server| XtraDB)?) (\d+\.\d+\.\d+)(-\d+)?\b", creator)
+                if match:
+                    redo.add(match[1].decode())
+                    if match[2] and b"Percona" in creator:
+                        builds.add(("percona", (match[1] + match[2]).decode()))
+            # Read only the tail of relevant text logs; never print their contents.
+            if not re.fullmatch(r"var/log/(?:mysqld\.log|mysql/error\.log|yum\.log|dnf\.rpm\.log)(?:[-.]\d+)?|var/lib/mysql/[^/]+\.err", name):
+                continue
+            with tar.extractfile(member) as f:
+                f.seek(max(0, member.size - 2**20))
+                lines = f.read().decode("utf-8", "replace").splitlines()
+            for line in reversed(lines):
+                pkg = re.search(r"(?:Installed|Updated|Upgraded):\s+(?:\d+:)?"
+                                r"(?:Percona-Server-server-(?:55|56|57)|percona-server-server)-"
+                                r"(?:\d+:)?(\d+\.\d+\.\d+-\d+)\b", line, re.I)
+                mysql_pkg = re.search(r"(?:Installed|Updated|Upgraded):\s+(?:\d+:)?mysql-community-server-"
+                                      r"(?:\d+:)?(\d+\.\d+\.\d+)-", line, re.I)
+                if re.search(r"(?:Installed|Updated|Upgraded):\s+(?:\d+:)?mariadb-server-\d", line, re.I):
+                    maria.add(name)
+                    break
+                if mysql_pkg:
+                    builds.add(("mysql", mysql_pkg[1]))
+                    break
+                startup = re.search(r"\bVersion:\s*['\x22]([^'\x22]+)['\x22]", line, re.I)
+                if startup:
+                    version = startup[1].removesuffix("-log")
+                    if "MariaDB" in version:
+                        maria.add("mysqld: " + version)
+                        break
+                    if "Percona Server" in line and re.fullmatch(r"\d+\.\d+\.\d+-\d+", version):
+                        builds.add(("percona", version))
+                        break
+                    if "MySQL Community Server" in line and re.fullmatch(r"\d+\.\d+\.\d+", version):
+                        builds.add(("mysql", version))
+                        break
+                if pkg:
+                    builds.add(("percona", pkg[1]))
+                    break
+
+    print("Метаданные архива: версии сервера =", sorted(builds),
+          "; версии redo =", sorted(redo), "; формат =", sorted(layouts), flush=True)
+    require(not maria, "Обнаружены признаки MariaDB: " + ", ".join(sorted(maria)))
+    require(all(sizes.values()), "В архиве нужны home/bitrix/www и var/lib/mysql")
+    require(len(builds) == 1, "Точный дистрибутив и релиз не определены однозначно")
+    family, version = builds.pop()
+    series = ".".join(version.split(".")[:2])
+    require(series in ("5.7", "8.0") and layouts == {series},
+            "Формат физических файлов не соответствует поддерживаемым 5.7/8.0")
+    require(not redo or redo == {version.split("-")[0]}, "Версии журнала и сервера расходятся")
+    repository = "percona/percona-server" if family == "percona" else "library/mysql"
+    image = repository + ":" + version
+    print("Образ для восстановления:", image, flush=True)
+    return sizes, image, version
+
+
+def check_space(sizes, base):
     required = sizes["www"] + sizes["data"] * 3 + 1024**3
     require(shutil.disk_usage(base).free >= required,
             f"Для распаковки и импорта требуется ориентировочно {required / 1024**3:.1f} ГиБ")
@@ -157,27 +230,23 @@ def quote(value):
     return "'" + value.replace("'", "''") + "'"
 
 
-def recover_database(data, db, work, name):
-    require((data / db / "b_module.frm").is_file() and (data / "ib_logfile0").is_file(),
-            "Нужен физический бэкап Percona 5.7 с b_module.frm и ib_logfile0")
-    with (data / "ib_logfile0").open("rb") as f:
-        header = f.read(512)
-    versions = re.findall(rb"(?:MySQL|Percona(?: Server)?)\s+(\d+\.\d+\.\d+)", header)
-    require(not versions or all(v == b"5.7.44" for v in versions),
-            "Версия redo-журнала отличается от проверенной 5.7.44")
+def recover_database(data, db, work, name, repository_tag, version):
+    dict_file = "b_module.frm" if version.startswith("5.7.") else "b_module.ibd"
+    require((data / db / dict_file).is_file(), "В архиве не найдена таблица b_module базы " + db)
     if not shutil.which("podman"):
         run(["dnf", "-y", "install", "podman"])
     for registry in ("mirror.gcr.io", "docker.io"):
-        image = registry + "/" + IMAGE
+        image = registry + "/" + repository_tag
         if subprocess.run(["podman", "image", "exists", image]).returncode == 0:
             break
         if subprocess.run(["podman", "pull", image]).returncode == 0:
             break
     else:
         raise RuntimeError("Не удалось получить образ Percona")
-    require("5.7.44-48" in output(["podman", "run", "--rm", "--network=none",
-                                     "--entrypoint=mysqld", image, "--version"]),
-            "Неожиданная версия образа")
+    banner = output(["podman", "run", "--rm", "--network=none", "--entrypoint=mysqld", image, "--version"])
+    vendor = "Percona Server" if repository_tag.startswith("percona/") else "MySQL Community Server"
+    require(vendor in banner and re.search(r"\bVer\s+" + re.escape(version) + r"(?=\s|$)", banner),
+            "Сборка загруженного образа отличается от архивной: " + banner)
     args = ["podman", "exec", name]
     client = ["--no-defaults", "--socket=" + SOCKET, "-uroot"]
     run(["podman", "run", "-d", "--name", name, "--network=none", "--user=mysql",
@@ -258,7 +327,8 @@ def restore():
         require(re.fullmatch(r"[a-zA-Z0-9_]{1,64}", existing_db), "Неизвестная конфигурация текущего сайта")
         ensure_empty(existing_db)
     user = pwd.getpwnam("bitrix")
-    check_space(archive, SITE)
+    sizes, image, version = inspect_archive(archive)
+    check_space(sizes, SITE)
     # Same filesystem as the document root. Old site is accessible only to root.
     work = Path(tempfile.mkdtemp(prefix="bitrix-restore-", dir=SITE.parent.parent))
     require(work.stat().st_dev == SITE.stat().st_dev, "Для переключения нужен один раздел с www")
@@ -289,7 +359,7 @@ def restore():
             "Нужен локальный пользователь сайта bitrix/bitrixN и непустой пароль")
     ensure_empty(db)
     name = "bx-" + work.name
-    dump, counts, charset = recover_database(private / "data", db, private, name)
+    dump, counts, charset = recover_database(private / "data", db, private, name, image, version)
     # The original physical archive and the verified logical dump remain available.
     print("Дамп готов. Переключаю сайт и импортирую базу...", flush=True)
     with pause():
@@ -346,12 +416,16 @@ def restore():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--inspect", action="store_true", help="Только определить версию СУБД в архиве")
+    options = parser.parse_args()
     def interrupt(signum, frame):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
+        if options.inspect:
+            inspect_archive(SITE / "backup.tar")
+            sys.exit(0)
         lock = open("/run/bitrix-beget-restore.lock", "a")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.umask(0o077)
