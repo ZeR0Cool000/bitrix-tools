@@ -304,7 +304,7 @@ def pause():
         require(not failures, "Не запустились службы: " + ", ".join(failures))
 
 
-def restore():
+def restore(domain):
     require(os.geteuid() == 0, "Запустите от root")
     archive = SITE / "backup.tar"
     osinfo = Path("/etc/os-release").read_text()
@@ -392,32 +392,105 @@ def restore():
             require(rc == 0, "Не удалось настроить пароль сайта в MySQL")
         grant_db = db if sql("SELECT @@partial_revokes") == "1" else db.replace("_", r"\_")
         sql(f"GRANT ALL PRIVILEGES ON `{grant_db}`.* TO {acct}")
-        previous = private / "previous-www"
-        SITE.rename(previous)
+        activate(work, db)
+    finish(work, domain)
+
+
+def activate(work, db):
+    stage = work / "www"
+    previous = work / "private/previous-www"
+    require(not previous.exists(), "Предыдущий каталог уже существует")
+    # Verify staged application credentials independently of HTTP/session bootstrap.
+    result = site_php(stage, """
+        $_SERVER['DOCUMENT_ROOT']=$argv[1]; chdir($argv[1]);
+        $c=(require 'bitrix/.settings.php')['connections']['value']['default'];
+        $m=new mysqli($c['host'],$c['login'],$c['password'],$c['database']);
+        $r=$m->query('SELECT DATABASE(), COUNT(*) FROM b_module')->fetch_row();
+        echo json_encode($r);
+    """)
+    actual, modules = json.loads(result)
+    require(actual == db and int(modules) > 0, "База из настроек сайта не прошла проверку")
+    SITE.rename(previous)
+    try:
+        stage.rename(SITE)
+    except BaseException:
+        previous.rename(SITE)
+        raise
+
+
+def http_check(domain):
+    # Follow only same-site HTTP(S) redirects, always through local nginx.
+    from urllib.parse import urljoin, urlsplit
+    url = "http://" + domain + "/"
+    with tempfile.TemporaryDirectory() as tmp:
+        body = Path(tmp) / "response"
+        for _ in range(6):
+            result = output(["curl", "-ksS", "--noproxy", "*", "--max-time", "45",
+                             "--resolve", domain + ":80:127.0.0.1",
+                             "--resolve", domain + ":443:127.0.0.1",
+                             "-o", str(body), "-w", "%{http_code}\n%{redirect_url}", url])
+            status, _, redirect = result.partition("\n")
+            if status == "200":
+                require(body.stat().st_size > 0, "Пустой HTTP 200")
+                print("Главная страница:", url, "HTTP 200")
+                return
+            require(status in ("301", "302", "303", "307", "308") and redirect,
+                    "Главная страница вернула HTTP " + status)
+            url = urljoin(url, redirect)
+            parts = urlsplit(url)
+            require(parts.scheme in ("http", "https") and parts.hostname == domain
+                    and parts.port in (None, 80, 443), "Редирект на другой адрес: " + url)
+        raise RuntimeError("Слишком много перенаправлений")
+
+
+def finish(work, domain):
+    previous = work / "private/previous-www"
+    if domain:
         try:
-            stage.rename(SITE)
-            result = site_php(SITE, """
-                $_SERVER['DOCUMENT_ROOT']=$argv[1]; chdir($argv[1]);
-                define('NO_KEEP_STATISTIC',true); define('NO_AGENT_CHECK',true);
-                require 'bitrix/modules/main/include/prolog_before.php';
-                $r=\\Bitrix\\Main\\Application::getConnection()->query('SELECT DATABASE() AS db')->fetch();
-                echo PHP_EOL.'BX_DB='.$r['db'];
-            """)
-            require(result.endswith("BX_DB=" + db), "Битрикс не загрузился: " + result[-1000:])
+            http_check(domain)
         except BaseException:
-            if not stage.exists():
-                SITE.rename(stage)
-            previous.rename(SITE)
+            with pause():
+                SITE.rename(work / "www")
+                try:
+                    previous.rename(SITE)
+                except BaseException:
+                    (work / "www").rename(SITE)
+                    raise
             raise
-    shutil.rmtree(private / "data")
-    print(f"ГОТОВО. Сайт: {SITE}. База: {db}. Объектов и модулей: {counts}.")
-    print(f"Дамп: {dump}. Исходный backup.tar: {previous / 'backup.tar'}")
+    data = work / "private/data"
+    if data.is_dir():
+        shutil.rmtree(data)
+    print(f"ГОТОВО. Сайт: {SITE}. Дамп: {work}/private/database.sql. Архив: {previous}/backup.tar")
+
+
+def resume(work, domain):
+    require(os.geteuid() == 0, "Запустите от root")
+    require(work.parent == SITE.parent.parent and work.name.startswith("bitrix-restore-")
+            and work.resolve() == work and work.stat().st_uid == 0
+            and not work.stat().st_mode & 0o022, "Укажите каталог предыдущего восстановления")
+    require((SITE / "backup.tar").is_file() and (work / "private/database.sql").is_file()
+            and (work / "www/bitrix/.settings.php").is_file()
+            and not (work / "private/previous-www").exists(), "Нет состояния для переключения")
+    db = site_php(work / "www", """
+        $_SERVER['DOCUMENT_ROOT']=$argv[1]; chdir($argv[1]);
+        echo (require 'bitrix/.settings.php')['connections']['value']['default']['database'];
+    """)
+    require(re.fullmatch(r"[a-zA-Z0-9_]{1,64}", db), "Неизвестная база")
+    with pause():
+        activate(work, db)
+    finish(work, domain)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inspect", action="store_true", help="Только определить версию СУБД в архиве")
+    parser.add_argument("--domain", help="Домен для проверки главной страницы на этом сервере")
+    parser.add_argument("--resume", type=Path, metavar="DIR", help="Переключить готовый сайт после успешного импорта")
     options = parser.parse_args()
+    if options.resume and (not options.domain or options.inspect):
+        parser.error("--resume требует --domain и несовместим с --inspect")
+    if options.domain and not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+", options.domain):
+        parser.error("Введите домен без протокола и пути")
     def interrupt(signum, frame):
         raise KeyboardInterrupt
 
@@ -429,6 +502,9 @@ if __name__ == "__main__":
         lock = open("/run/bitrix-beget-restore.lock", "a")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.umask(0o077)
-        restore()
+        if options.resume:
+            resume(options.resume, options.domain)
+        else:
+            restore(options.domain)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, tarfile.TarError) as err:
         sys.exit("Остановка: " + str(err))
