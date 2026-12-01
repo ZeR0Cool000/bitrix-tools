@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import pwd
 import re
 import shutil
+import secrets
 import signal
 import stat
 import subprocess
@@ -304,7 +305,50 @@ def pause():
         require(not failures, "Не запустились службы: " + ", ".join(failures))
 
 
-def restore(domain):
+def replace_db_login(stage, login, password):
+    """Edit only unambiguous literal credentials; retain all other PHP bytes."""
+    modern = stage / "bitrix/.settings.php"
+    legacy = stage / "bitrix/php_interface/dbconn.php"
+    literal = rb"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")"""
+    updates = {}
+    for path in (legacy, modern):
+        if path == legacy and not path.exists():
+            continue
+        data = path.read_bytes()
+        for field, value in (("login", login), ("password", password)):
+            if path == modern:
+                prefix = rb"""^[ \t]*['"]""" + field.encode() + rb"""['"]\s*=>\s*"""
+                end = rb"(?=\s*[,\)])"
+            else:
+                var = b"DBLogin" if field == "login" else b"DBPassword"
+                prefix = rb"^[ \t]*\$" + var + rb"\s*=\s*"
+                end = rb"(?=\s*;)"
+                if not re.search(rb"\$DB(?:Login|Password)\b", path.read_bytes()):
+                    break
+            pattern = re.compile(b"(" + prefix + b")" + literal + end, re.M)
+            require(len(list(pattern.finditer(data))) == 1,
+                    "Проверьте объявление " + field + " в " + str(path))
+            data = pattern.sub(lambda m: m[1] + b"'" + value.encode("ascii") + b"'", data)
+        updates[path] = data
+    # Write as the application user, atomically, without printing either password.
+    writer = """
+import os, sys, tempfile
+from pathlib import Path
+p = Path(sys.argv[1])
+fd, name = tempfile.mkstemp(dir=p.parent)
+try:
+    with os.fdopen(fd, 'wb') as f:
+        f.write(sys.stdin.buffer.read())
+    os.chmod(name, 0o640)
+    os.replace(name, p)
+finally:
+    if os.path.exists(name): os.unlink(name)
+"""
+    for path, data in updates.items():
+        run(["sudo", "-u", "bitrix", "--", "python3", "-c", writer, str(path)], input=data)
+
+
+def restore(domain, prepared=None):
     require(os.geteuid() == 0, "Запустите от root")
     archive = SITE / "backup.tar"
     osinfo = Path("/etc/os-release").read_text()
@@ -328,23 +372,35 @@ def restore(domain):
         ensure_empty(existing_db)
     user = pwd.getpwnam("bitrix")
     sizes, image, version = inspect_archive(archive)
-    check_space(sizes, SITE)
-    # Same filesystem as the document root. Old site is accessible only to root.
-    work = Path(tempfile.mkdtemp(prefix="bitrix-restore-", dir=SITE.parent.parent))
-    require(work.stat().st_dev == SITE.stat().st_dev, "Для переключения нужен один раздел с www")
-    print("Каталог восстановления:", work, flush=True)
-    work.chmod(0o711)
-    private = work / "private"
-    private.mkdir(mode=0o700)
-    stage = work / "www"
-    print("Распаковываю сайт и физическую базу (bitrix/backup пропускается)...", flush=True)
-    unpack(archive, work)
-    (work / "data").rename(private / "data")
-    patch_legacy(stage)
-    run(["chown", "-hR", f"{user.pw_uid}:{user.pw_gid}", str(stage)])
-    # Preserve web-server access to static files on BitrixVM.
-    run(["chmod", "-R", "u+rwX,g+rX", str(stage)])
-    stage.chmod(stat.S_IMODE(SITE.stat().st_mode))
+    if prepared:
+        work = prepared
+        require(work.parent == SITE.parent.parent and work.name.startswith("bitrix-restore-")
+                and work.resolve() == work and work.stat().st_uid == 0
+                and not work.stat().st_mode & 0o022, "Неверный каталог распаковки")
+        private = work / "private"
+        stage = work / "www"
+        require(private.resolve() == private and private.stat().st_uid == 0
+                and not private.stat().st_mode & 0o077 and (private / "data/ibdata1").is_file()
+                and (stage / "bitrix/.settings.php").is_file() and not (private / "database.sql").exists()
+                and not (private / "previous-www").exists(), "Ожидается распаковка до начала импорта")
+    else:
+        check_space(sizes, SITE)
+        # Same filesystem as the document root. Old site is accessible only to root.
+        work = Path(tempfile.mkdtemp(prefix="bitrix-restore-", dir=SITE.parent.parent))
+        require(work.stat().st_dev == SITE.stat().st_dev, "Для переключения нужен один раздел с www")
+        print("Каталог восстановления:", work, flush=True)
+        work.chmod(0o711)
+        private = work / "private"
+        private.mkdir(mode=0o700)
+        stage = work / "www"
+        print("Распаковываю сайт и физическую базу (bitrix/backup пропускается)...", flush=True)
+        unpack(archive, work)
+        (work / "data").rename(private / "data")
+        patch_legacy(stage)
+        run(["chown", "-hR", f"{user.pw_uid}:{user.pw_gid}", str(stage)])
+        # Preserve web-server access to static files on BitrixVM.
+        run(["chmod", "-R", "u+rwX,g+rX", str(stage)])
+        stage.chmod(stat.S_IMODE(SITE.stat().st_mode))
     config = json.loads(site_php(stage, """
         $_SERVER['DOCUMENT_ROOT']=$argv[1]; chdir($argv[1]);
         $config=require 'bitrix/.settings.php';
@@ -355,9 +411,23 @@ def restore(domain):
     require(re.fullmatch(r"[a-zA-Z0-9_]{1,64}", db) and db.lower() not in
             ("mysql","sys","performance_schema","information_schema","ndbinfo"),
             "Недопустимое имя базы")
-    require(re.fullmatch(r"bitrix[0-9_]*", login) and host == "localhost" and password,
-            "Нужен локальный пользователь сайта bitrix/bitrixN и непустой пароль")
+    require(host == "localhost", "Архивный хост БД должен быть localhost")
     ensure_empty(db)
+    if login == "root":
+        login = "bitrix" + str(secrets.randbits(64))
+        password = "Bx7!" + secrets.token_hex(24)
+        require(sql(f"SELECT COUNT(*) FROM mysql.user WHERE User='{login}'") == "0",
+                "Имя новой учётной записи уже занято")
+        replace_db_login(stage, login, password)
+        verified = json.loads(site_php(stage, """
+            $_SERVER['DOCUMENT_ROOT']=$argv[1]; chdir($argv[1]);
+            $c=(require 'bitrix/.settings.php')['connections']['value']['default'];
+            echo json_encode([$c['database'],$c['login'],$c['password'],$c['host']]);
+        """))
+        require(verified == [db, login, password, host], "Проверка новых настроек БД не прошла")
+        print("Подготовлена отдельная учётная запись сайта:", login, flush=True)
+    require(re.fullmatch(r"bitrix[0-9_]*", login) and password,
+            "Проверьте имя пользователя сайта и наличие пароля")
     name = "bx-" + work.name
     dump, counts, charset = recover_database(private / "data", db, private, name, image, version)
     # The original physical archive and the verified logical dump remain available.
@@ -486,7 +556,10 @@ if __name__ == "__main__":
     parser.add_argument("--inspect", action="store_true", help="Только определить версию СУБД в архиве")
     parser.add_argument("--domain", help="Домен для проверки главной страницы на этом сервере")
     parser.add_argument("--resume", type=Path, metavar="DIR", help="Переключить готовый сайт после успешного импорта")
+    parser.add_argument("--from-unpacked", type=Path, metavar="DIR", help="Продолжить из каталога, распакованного до создания дампа")
     options = parser.parse_args()
+    if options.from_unpacked and (options.resume or options.inspect):
+        parser.error("--from-unpacked несовместим с --resume и --inspect")
     if options.resume and (not options.domain or options.inspect):
         parser.error("--resume требует --domain и несовместим с --inspect")
     if options.domain and not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z0-9-]+", options.domain):
@@ -505,6 +578,6 @@ if __name__ == "__main__":
         if options.resume:
             resume(options.resume, options.domain)
         else:
-            restore(options.domain)
+            restore(options.domain, options.from_unpacked)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, tarfile.TarError) as err:
         sys.exit("Остановка: " + str(err))
